@@ -780,6 +780,45 @@ const complaintsForAge = (age) => [
 const specOf = (cc) => E.specFor(cc, ageMonths())[1];
 const STATUS_TEXT = { sourced: "有公開出處", partly_sourced: "部分有出處", unsourced: "尚無出處", candidate: "待定" };
 
+// ---------- AI 判讀（選用） ----------
+// 本機版留空：不顯示 AI 選項，不連網，照原本的關鍵字版運作。上線版的網址由 build.py 的 AI_URL 填入。
+const AI_URL = "https://triage-nav-ai.chen8how.workers.dev/";
+const AI_NUM = { temp_c: [34, 43], fever_hours: [0, 2160], cough_days: [0, 365], vomit_times_24h: [0, 100], diarrhea_times_24h: [0, 100] };
+const AI_BOOL = ["urine_decreased", "ear_pain", "painful_urination", "blood_in_stool", "took_antipyretic"];
+const AI_ENUM = ["activity_after_antipyretic", "drinking"];
+let aiOn = false, aiBusy = null; // 預設關閉，使用者自己打開才會送出文字
+async function askAI(text) {
+  try {
+    const r = await fetch(AI_URL, { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text }), signal: AbortSignal.timeout(13000) });
+    const a = r.ok ? await r.json() : null;
+    return a && typeof a === "object" ? a : null;
+  } catch (e) { return null; }
+}
+// 把 AI 的結果併進關鍵字版的結果。AI 只能增加警訊，不能取消；格式不對的值一律丟掉
+// 回傳 { u: 要帶入的欄位, crisis: AI 懷疑是輕生或誤食時要先問使用者的主訴，沒有就是 null }
+function mergeAI(local, a, kase) {
+  const u = { ...local };
+  const red = [...QB, ...CF].map((x) => x.field);
+  for (const f of Array.isArray(a.red_flags) ? a.red_flags : []) if (red.includes(f)) u[f] = true;
+  for (const [f, [min, max]] of Object.entries(AI_NUM)) {
+    if (!(f in u) && typeof a[f] === "number" && a[f] >= min && a[f] <= max) u[f] = a[f];
+  }
+  for (const f of AI_BOOL) if (!(f in u) && (a[f] === "有" || a[f] === "沒有")) u[f] = a[f] === "有";
+  for (const f of AI_ENUM) if (!(f in u) && F[f].options.includes(a[f])) u[f] = a[f];
+  const fits = (id) => complaintsForAge(ageMonths()).some((c) => c.id === id);
+  let crisis = { self_harm: "mental_health", poisoning: "poisoning" }[a.crisis] || null;
+  if (crisis && (kase.chief_complaint === crisis || !fits(crisis))) crisis = null;
+  // 誤食要等使用者確認才換過去，不能直接當成主訴
+  if (!kase.chief_complaint && fits(a.chief_complaint) && !(crisis === "poisoning" && a.chief_complaint === crisis)) u.chief_complaint = a.chief_complaint;
+  if ((u.chief_complaint || kase.chief_complaint) === "head_injury" && "vomit_times_24h" in u) {
+    if (!("vomit_count" in u)) u.vomit_count = u.vomit_times_24h;
+    delete u.vomit_times_24h;
+  }
+  return { u, crisis };
+}
+let aiNote = false; // AI 連不上、但關鍵字版有聽懂時，在下一個畫面上方提醒
+
 // ---------- 狀態 ----------
 const blank = () => ({
   profile: { who: null, ageValue: "", ageUnit: "歲", sex: null, highRisk: [] },
@@ -1038,13 +1077,14 @@ function go(name, params = {}) {
   render();
 }
 function replace(name, params = {}) {
-  stack[stack.length - 1] = { ...stack[stack.length - 1], name, params, chosen: null };
+  stack[stack.length - 1] = { ...stack[stack.length - 1], name, params, chosen: null, aiNote: false };
   render();
 }
 function restart() {
   S = blank();
   applySaved();
   typedDraft = "";
+  aiOn = false; aiBusy = null; aiNote = false;
   cardZoom = false; ageWarned = ""; nfcEntry = false;
   stack = [{ name: "profile", snap: snapshot() }];
   history.pushState({ depth: 0 }, "");
@@ -1395,10 +1435,11 @@ screens.type = ({ msg } = {}) => ({
   title: "用打字描述",
   body: `<h1>說說看是什麼情況</h1>
     <p class="sub">例如：「燒到 39 度，燒了兩天，精神還好，有喝水」。</p>
-    <textarea id="typed" placeholder="描述症狀、多久了、精神和喝水的情況">${esc(typedDraft || "")}</textarea>
+    <textarea id="typed" maxlength="500" placeholder="描述症狀、多久了、精神和喝水的情況">${esc(typedDraft || "")}</textarea>
     ${("webkitSpeechRecognition" in window || "SpeechRecognition" in window) ? `<button class="btn" style="margin-top:10px" data-act="voice" id="voice">${icon("mic")}用說的（需要網路）</button>` : ""}
     <div class="err" id="type-err" role="alert">${esc(msg || "")}</div>
-    <div class="note" style="margin-top:14px">${icon("info")}<div>離線版用關鍵字判讀，只聽得懂常見說法；聽不懂的部分，接下來會用選項再問一次。</div></div>`,
+    ${AI_URL ? `<label class="switch" style="margin-top:14px"><span>用 AI 幫忙判讀<br><span class="tiny">打開後，上面這段文字會傳給 Google Gemini 免費版，Google 可能用來改進產品。請只輸入編造的範例，不要寫真實病情或個人資料。年齡等基本資料不會傳。</span></span><input type="checkbox" id="ai-on" ${aiOn ? "checked" : ""}></label>` : ""}
+    <div class="note" style="margin-top:14px">${icon("info")}<div>${AI_URL ? "AI 只負責聽懂描述，急不急由固定規則判斷。沒打開 AI 時用關鍵字判讀，只聽得懂常見說法" : "離線版用關鍵字判讀，只聽得懂常見說法"}；聽不懂的部分，接下來會用選項再問一次。</div></div>`,
   footer: `<button class="btn btn-primary" data-act="type-send">送出</button>`,
 });
 
@@ -1418,6 +1459,22 @@ screens.redconfirm = ({ queue }) => {
   };
 };
 
+// AI 懷疑是輕生或誤食：先問使用者，確認後才換題組（換題組會清掉原本症狀的回答）
+screens.aicrisis = ({ to }) => {
+  const old = COMPLAINT_UI.find((c) => c.id === S.kase.chief_complaint);
+  const q = to === "mental_health" ? "你的描述可能和「想傷害自己」有關，現在有這個情況嗎？" : "你的描述可能是「誤食、吃錯藥」，有這個情況嗎？";
+  return {
+    title: "確認",
+    body: `<div class="banner lv-RED"><div class="lv">${icon("alert")}需要先確認</div><div class="big" style="font-size:24px">${esc(q)}</div></div>
+      ${old ? `<p class="sub">選「有」或「不確定」會改問這方面的題目，「${esc(old.t)}」已經回答的內容會清掉。選「沒有」就照原本的繼續。</p>` : ""}
+      <div class="stack">
+        <button class="opt-btn" data-act="crisisans" data-val="yes">有</button>
+        <button class="opt-btn" data-act="crisisans" data-val="no">沒有</button>
+        <button class="opt-btn unsure" data-act="crisisans" data-val="unsure">不確定</button></div>`,
+    footer: "",
+  };
+};
+
 // ---------- 繪製 ----------
 let lastScreen = null, lockUntil = 0, lastDepth = 1;
 function render() {
@@ -1427,7 +1484,9 @@ function render() {
   if (changed) { lastScreen = key; lockUntil = performance.now() + 400; }
   if (cur.name !== "symptom") symptomNote = "";
   const out = screens[cur.name](cur.params || {});
-  $("main").innerHTML = out.body;
+  if (changed) { if (aiNote) cur.aiNote = true; aiNote = false; }
+  $("main").innerHTML = (cur.aiNote && cur.name !== "emergency"
+    ? `<div class="note" role="status" style="margin-bottom:12px">${icon("info")}<div>AI 暫時連不上，這次改用關鍵字判讀。沒聽懂的部分會用選項再問一次。</div></div>` : "") + out.body;
   // 動態只用來「定位」：往前滑入、往回從左邊滑入。緊急畫面不加動畫，119 一出現就能按
   const m = $("main");
   m.classList.remove("enter-fwd", "enter-back");
@@ -1577,6 +1636,55 @@ function afterAnswer() {
   next();
 }
 
+// 送出打字描述：關鍵字版一定會跑；使用者打開 AI 時再請 AI 補充
+async function sendTyped() {
+  if (aiBusy && aiBusy === stack[stack.length - 1]) return; // 這一頁正在等 AI
+  const text = $("typed").value.trim();
+  if (!text) { $("type-err").textContent = "請先輸入描述"; return; }
+  typedDraft = text;
+  let u = Extractor.extract(text, S.kase);
+  let aiFailed = false, crisis = null;
+  const urgent = [...QB, ...CF].some((x) => u[x.field] === true || u[x.field] === "unknown")
+    || ["mental_health", "poisoning"].includes(u.chief_complaint);
+  // 關鍵字版已經抓到警訊時不等 AI，直接請使用者確認
+  if (AI_URL && aiOn && !urgent) {
+    const cur = stack[stack.length - 1];
+    const btn = document.querySelector('[data-act="type-send"]');
+    aiBusy = cur;
+    $("type-err").textContent = "";
+    $("typed").disabled = true; btn.disabled = true; btn.textContent = "AI 判讀中…";
+    const a = await askAI(text);
+    if (aiBusy === cur) aiBusy = null;
+    if (stack[stack.length - 1] !== cur) return; // 等待時已經離開這一頁
+    if ($("typed")) $("typed").disabled = false;
+    const b2 = document.querySelector('[data-act="type-send"]');
+    if (b2) { b2.disabled = false; b2.textContent = "送出"; }
+    if (a) ({ u, crisis } = mergeAI(u, a, S.kase)); else aiFailed = true;
+  }
+  if (!Object.keys(u).length && !crisis) {
+    $("type-err").innerHTML = `${aiFailed ? "AI 暫時連不上，已改用關鍵字判讀。" : ""}沒有聽懂，可以換個說法，或回上一頁用選項回答。如果是緊急狀況，請不要等，直接撥打 119。<a class="btn btn-danger" style="margin-top:10px" href="tel:119">${icon("phone")}撥打 119</a>`;
+    return;
+  }
+  S.typed = text;
+  aiNote = aiFailed;
+  // 已經選了別的症狀，但描述提到輕生或服毒：換成對應的題組（舊題組的回答清掉）
+  if (u.chief_complaint && S.kase.chief_complaint && u.chief_complaint !== S.kase.chief_complaint) switchComplaint(u.chief_complaint);
+  const redFields = [...QB.map((b) => b.field), ...CF.map((c) => c.field)];
+  // 已經表示「按錯了」的警訊不再重複確認（避免同一段文字一直跳回確認題）
+  const queue = Object.keys(u).filter((f) => redFields.includes(f) && (u[f] === true || u[f] === "unknown") && !S.pressedWrong.includes(F[f].label));
+  for (const [f, v] of Object.entries(u)) {
+    if (queue.includes(f)) continue;
+    // 打字比對到的症狀不適用這個年齡或性別（例如兒童說「沒力氣」）時不帶入，改讓使用者從格子選
+    if (f === "chief_complaint") { if (complaintsForAge(ageMonths()).some((c) => c.id === v)) S.kase.chief_complaint = v; continue; }
+    if (redFields.includes(f) && QB.some((b) => b.field === f) && S.flagsCleared) continue;
+    setAnswer(f, v);
+  }
+  pruneToSpec();
+  if (queue.length) return go("redconfirm", { queue, crisis });
+  if (crisis) return go("aicrisis", { to: crisis });
+  return S.kase.chief_complaint ? next() : toSymptom();
+}
+
 document.addEventListener("click", (e) => {
   const el = e.target.closest("[data-act]");
   if (!el) return;
@@ -1685,39 +1793,22 @@ document.addEventListener("click", (e) => {
       S.pressedWrong.push(F[f].label);
       return backKeeping();
     }
-    case "type-send": {
-      const text = $("typed").value.trim();
-      if (!text) { $("type-err").textContent = "請先輸入描述"; return; }
-      typedDraft = text;
-      const u = Extractor.extract(text, S.kase);
-      if (!Object.keys(u).length) {
-        $("type-err").innerHTML = `沒有聽懂，可以換個說法，或回上一頁用選項回答。如果是緊急狀況，請不要等，直接撥打 119。<a class="btn btn-danger" style="margin-top:10px" href="tel:119">${icon("phone")}撥打 119</a>`;
-        return;
-      }
-      S.typed = text;
-      // 已經選了別的症狀，但描述提到輕生或服毒：換成對應的題組（舊題組的回答清掉）
-      if (u.chief_complaint && S.kase.chief_complaint && u.chief_complaint !== S.kase.chief_complaint) switchComplaint(u.chief_complaint);
-      const redFields = [...QB.map((b) => b.field), ...CF.map((c) => c.field)];
-      // 已經表示「按錯了」的警訊不再重複確認（避免同一段文字一直跳回確認題）
-      const queue = Object.keys(u).filter((f) => redFields.includes(f) && (u[f] === true || u[f] === "unknown") && !S.pressedWrong.includes(F[f].label));
-      for (const [f, v] of Object.entries(u)) {
-        if (queue.includes(f)) continue;
-        // 打字比對到的症狀不適用這個年齡或性別（例如兒童說「沒力氣」）時不帶入，改讓使用者從格子選
-        if (f === "chief_complaint") { if (complaintsForAge(ageMonths()).some((c) => c.id === v)) S.kase.chief_complaint = v; continue; }
-        if (redFields.includes(f) && QB.some((b) => b.field === f) && S.flagsCleared) continue;
-        setAnswer(f, v);
-      }
-      pruneToSpec();
-      if (queue.length) return go("redconfirm", { queue });
-      return S.kase.chief_complaint ? next() : toSymptom();
-    }
+    case "type-send": sendTyped(); return;
     case "redans": {
       const cur = stack[stack.length - 1];
       const [f, ...rest] = cur.params.queue;
       S.kase[f] = JSON.parse(el.dataset.val);
       if (S.kase[f] !== false) return replace("emergency");
       S.asked.add(f); // 已經回答過，點選流程不再重複問
-      if (rest.length) return replace("redconfirm", { queue: rest });
+      if (rest.length) return replace("redconfirm", { queue: rest, crisis: cur.params.crisis });
+      if (cur.params.crisis) return replace("aicrisis", { to: cur.params.crisis });
+      return S.kase.chief_complaint ? next("replace") : toSymptom();
+    }
+    case "crisisans": {
+      if (el.dataset.val !== "no") {
+        switchComplaint(stack[stack.length - 1].params.to);
+        pruneToSpec();
+      }
       return S.kase.chief_complaint ? next("replace") : toSymptom();
     }
     case "voice": {
@@ -1750,7 +1841,10 @@ document.addEventListener("keydown", (e) => {
   if (e.target.id === "age") { e.preventDefault(); lockUntil = 0; document.querySelector('[data-act="profile-next"]')?.click(); }
   if (e.target.id === "exact") { e.preventDefault(); lockUntil = 0; document.querySelector('[data-act="exact"]')?.click(); }
 });
-document.addEventListener("change", (e) => { if (e.target.id === "remember") rememberMe = e.target.checked; });
+document.addEventListener("change", (e) => {
+  if (e.target.id === "remember") rememberMe = e.target.checked;
+  if (e.target.id === "ai-on") aiOn = e.target.checked;
+});
 document.addEventListener("input", (e) => {
   if (e.target.id === "age") { S.profile.ageValue = e.target.value.trim(); $("age-err").textContent = ""; refreshPregnant(); }
   if (e.target.id === "typed") typedDraft = e.target.value;
