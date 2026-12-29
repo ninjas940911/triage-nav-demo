@@ -528,6 +528,26 @@ const Extractor = (() => {
     return CN[s] ?? null;
   }
 
+  // 數量說法：「三天多」「超過三天」「三天以上」「三四天」「三到四天」。
+  // 規則的門檻多半是「超過 N」，所以帶有「多、超過、以上」的一定要記成大於 N，範圍取比較大的那個，寧可判重不判輕。
+  // 看不懂的數字回傳 null，不帶入欄位，改用選項問。
+  const AMOUNT = "(?<a>\\d+(?:\\.\\d+)?|[一二兩三四五六七八九十半]+)(?:(?:-|~|～|到|至|、|或)(?<b>\\d+(?:\\.\\d+)?|[一二兩三四五六七八九十半]+))?(?<m1>多)?(?<ge>個)?(?<m2>多|半)?";
+  const FILL = "(?:到現在|到今天|不退|已經|大概|大約|差不多|將近|持續|連續|整整|超過|不只|不止|至少|了|有|快|約|都)*";
+  const MORE = /超過|不只|不止|至少/;
+  function amount(m, pre, tail) {
+    const { a, b, m1, m2 } = m.groups;
+    let lo = toNum(a), hi = b === undefined ? lo : toNum(b);
+    if (b === undefined && /^[一二兩三四五六七八九]{2}$/.test(a)) { lo = CN[a[0]]; hi = CN[a[1]]; if (hi !== lo + 1) return null; }
+    if (lo === null || hi === null) return null;
+    if (hi < lo) [lo, hi] = [hi, lo];
+    if (m2 === "半" || tail === "半") { lo += 0.5; hi += 0.5; }
+    return { lo, hi, over: MORE.test(pre || "") || m1 === "多" || m2 === "多" || tail === "多" || tail === "以上" };
+  }
+  // 換成欄位的數值，另外附上給確認頁看的說法（沒有特別說法時是 undefined）
+  const words = (q, unit) => (q.over ? `超過 ${q.hi} ${unit}` : q.lo !== q.hi ? `${q.lo} 到 ${q.hi} ${unit}` : undefined);
+  const asHours = (q, unit) => ({ value: unit === "天" ? q.hi * 24 + (q.over ? 8 : 0) : q.hi + (q.over ? 1 : 0), label: words(q, unit) });
+  const asTimes = (q) => ({ value: q.hi + (q.over ? 1 : 0), label: words(q, "次") });
+
   // 否定詞要緊接在關鍵字前面才算（中間只能隔「有、再、很、那麼」這類字）。
   // 「不停抽搐」「不斷抽搐」「不舒服發燒」「沒吃飯頭痛」裡的「不、沒」不是在否定後面的症狀
   // 「分別、個別」的「別」不是否定；「特別」在 extract 開頭就先換成「很」
@@ -687,20 +707,43 @@ const Extractor = (() => {
   function readTemp(t) {
     const TAIL = "(?!\\d|天|小時|個|次|歲|分|週|點|月|日)";
     const ok = (v) => (v !== null && v >= 34 && v <= 43 ? v : null);
+    // 「41 度多」「超過 41 度」要記成大於 41（超過 41°C 是緊急警訊）；「沒有超過 41 度」不算
+    const more = (m) => /(?<!沒有|沒|未|不|不會)(?:超過|不只|不止|破)$/.test(t.slice(0, m.index).slice(-5)) || /^(?:多|以上)/.test(t.slice(m.index + m[0].length));
+    const plus = (v, m) => (v !== null && more(m) && ok(v + 0.1) !== null ? { value: Math.round(v * 10 + 1) / 10, label: `超過 ${v}°C` } : { value: v });
     let m = t.match(new RegExp("(\\d{2}(?:\\.\\d+)?|[三四]十[一二三四五六七八九]?)(?:點([\\d一二三四五六七八九]))?(?:度|°|℃)(?:C|c)?(?:(半)|([\\d一二三四五六七八九])" + TAIL + ")?"));
     if (m) {
       const extra = m[2] || m[4];
-      return ok(toNum(m[1]) + (m[3] ? 0.5 : extra ? toNum(extra) / 10 : 0));
+      return plus(ok(toNum(m[1]) + (m[3] ? 0.5 : extra ? toNum(extra) / 10 : 0)), m);
     }
     m = t.match(new RegExp("(?:體溫|耳溫|額溫|燒到|發燒|高燒|燒)(?:是|到|大概|大約|約|快|有|了|:|：)*(\\d{2}(?:\\.\\d+)?)" + TAIL));
-    return m ? ok(Number(m[1])) : null;
+    return m ? plus(ok(Number(m[1])), m) : { value: null };
   }
 
-  function extract(text, kase = {}) {
+  // AI 只會回一個數字，「超過三天」也可能回 72。原文有「多、超過、以上」或範圍時，照上面的規則補回來
+  function tighten(text, field, v) {
+    const t = norm(text), unit = field === "fever_hours" ? "(?<u>小時|天)" : "(?<u>次)";
+    if (!["fever_hours", "vomit_times_24h", "diarrhea_times_24h"].includes(field)) return { value: v };
+    for (const m of t.matchAll(new RegExp("(?<!沒有|沒|未|不|不會)(?<pre>超過|不只|不止|至少)?" + AMOUNT + unit + "(?<tail>多|半|以上)?", "g"))) {
+      const q = amount(m, m.groups.pre, m.groups.tail);
+      if (!q) continue;
+      const r = m.groups.u === "次" ? asTimes(q) : asHours(q, m.groups.u), k = m.groups.u === "天" ? 24 : 1;
+      if ((v === q.lo * k || v === q.hi * k || v === Math.floor(q.hi) * k) && r.value > v) return r;
+    }
+    return { value: v };
+  }
+
+  const norm = (text) =>
     // 全形數字轉半形，去掉空白和「不小心」（裡面的「不」不是否定），統一異體字。「特別」換成「很」：「特別喘」才不會被讀成「別喘」（沒有喘），「心跳特別快」也才對得到「心跳很快」
-    const t = text.replace(/[０-９．]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xFEE0)).replace(/\s/g, "").replace(/特別/g, "很")
+    text.replace(/[０-９．]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xFEE0)).replace(/\s/g, "").replace(/特別/g, "很")
       .replace(/(?<!普拿)疼/g, "痛").replace(/痠/g, "酸").replace(/祕/g, "秘").replace(/甚麼/g, "什麼").replace(/不小心/g, "");
+
+  // 回傳要帶入的欄位；u.labels（不會被列舉）是確認頁要顯示的說法，例如「超過 3 天」
+  function extract(text, kase = {}) {
+    const t = norm(text);
     const u = {};
+    const labels = {};
+    Object.defineProperty(u, "labels", { value: labels });
+    const put = (f, r) => { if (r && r.value !== null && !Number.isNaN(r.value)) { u[f] = r.value; if (r.label) labels[f] = r.label; } };
     // 已經選了別的症狀，但提到輕生或服毒：換到對應的題組，不能當作沒聽懂
     const crisis = hitPos(t, CRISIS_WORDS) ? "mental_health" : hitPos(t, POISON_WORDS) ? "poisoning" : null;
     if (crisis && kase.chief_complaint !== crisis) u.chief_complaint = crisis;
@@ -709,16 +752,16 @@ const Extractor = (() => {
       // 「燒三天了」這種沒有「發燒」兩字的說法
       if (!u.chief_complaint && new RegExp("燒(?:了|大概|快|約)*" + NUM + "(個)?(小時|天)").test(t)) u.chief_complaint = "fever";
     }
-    const temp = readTemp(t);
-    if (temp !== null) u.temp_c = temp;
-    let m = t.match(new RegExp("燒(?:了|大概|快|約)*" + NUM + "(個)?(小時|天)"));
-    if (m) { const n = toNum(m[1]); u.fever_hours = m[3] === "天" ? n * 24 : n; }
+    put("temp_c", readTemp(t));
+    // 「退燒三天」不是發燒三天
+    let m = t.match(new RegExp("(?<!退)燒(?<pre>" + FILL + ")" + AMOUNT + "(?<u>小時|天)(?<tail>多|半|以上)?")), q;
+    if (m && (q = amount(m, m.groups.pre, m.groups.tail))) put("fever_hours", asHours(q, m.groups.u));
     m = t.match(new RegExp("咳(?:了|嗽)?(?:大概|快)?" + NUM + "(天|週|星期|個月)"));
-    if (m) u.cough_days = toNum(m[1]) * { 天: 1, 週: 7, 星期: 7, 個月: 30 }[m[2]];
-    m = t.match(new RegExp("吐(?:了)?" + NUM + "次"));
-    if (m) u.vomit_times_24h = toNum(m[1]);
-    m = t.match(new RegExp("(?:拉|腹瀉)(?:了)?" + NUM + "次"));
-    if (m) u.diarrhea_times_24h = toNum(m[1]);
+    if (m && (q = amount({ groups: { a: m[1] } }))) u.cough_days = q.hi * { 天: 1, 週: 7, 星期: 7, 個月: 30 }[m[2]];
+    for (const [f, w] of [["vomit_times_24h", "吐"], ["diarrhea_times_24h", "(?:拉|腹瀉)"]]) {
+      m = t.match(new RegExp(w + "(?<pre>" + FILL + ")" + AMOUNT + "次(?<tail>多|以上)?"));
+      if (m && (q = amount(m, m.groups.pre, m.groups.tail))) put(f, asTimes(q));
+    }
 
     if (anyIn(t, ["沒精神", "精神不好", "精神很差", "活動力差", "軟趴趴", "一直睡", "活動力不好"])) u.activity_after_antipyretic = "比平常差";
     else if (anyIn(t, ["精神很好", "精神還好", "精神不錯", "活蹦亂跳", "還會玩", "精神正常"])) u.activity_after_antipyretic = "正常";
@@ -741,10 +784,10 @@ const Extractor = (() => {
       if (v !== null) u[f] = v;
     }
     // 撞到頭的規則用「撞到後吐幾次」
-    if ((u.chief_complaint || kase.chief_complaint) === "head_injury" && "vomit_times_24h" in u) { u.vomit_count = u.vomit_times_24h; delete u.vomit_times_24h; }
+    if ((u.chief_complaint || kase.chief_complaint) === "head_injury" && "vomit_times_24h" in u) { u.vomit_count = u.vomit_times_24h; labels.vomit_count = labels.vomit_times_24h; delete u.vomit_times_24h; }
     return u;
   }
-  return { extract };
+  return { extract, tighten };
 })();
 
 if (typeof module !== "undefined") module.exports = { Extractor };
@@ -1830,6 +1873,7 @@ async function sendTyped() {
   if (!text) { $("type-err").textContent = "請先輸入描述"; return; }
   typedDraft = text;
   let u = Extractor.extract(text, S.kase);
+  const heard = { ...u }, says = { ...u.labels }; // says：數字的說法，例如「超過 3 天」
   let aiFailed = false, crisis = null;
   const urgent = [...QB, ...CF].some((x) => u[x.field] === true || u[x.field] === "unknown")
     || ["mental_health", "poisoning"].includes(u.chief_complaint);
@@ -1847,6 +1891,8 @@ async function sendTyped() {
     const b2 = document.querySelector('[data-act="type-send"]');
     if (b2) { b2.disabled = false; b2.textContent = "送出"; }
     if (a) ({ u, crisis } = mergeAI(u, a, S.kase)); else aiFailed = true;
+    // AI 補上的數字：原文說「超過、多、以上」時不能剛好記成門檻值
+    for (const f of Object.keys(u)) if (!(f in heard) && typeof u[f] === "number") { const x = Extractor.tighten(text, f, u[f]); u[f] = x.value; says[f] = x.label; }
   }
   if (!Object.keys(u).length && !crisis) {
     $("type-err").innerHTML = `${aiFailed ? "AI 暫時連不上，已改用關鍵字判讀。" : ""}沒有聽懂，可以換個說法，或回上一頁用選項回答。如果是緊急狀況，請不要等，直接撥打 119。<a class="btn btn-danger" style="margin-top:10px" href="tel:119">${icon("phone")}撥打 119</a>`;
@@ -1866,7 +1912,7 @@ async function sendTyped() {
     // 打字比對到的症狀不適用這個年齡或性別（例如兒童說「沒力氣」）時不帶入，改讓使用者從格子選
     if (f === "chief_complaint") { if (complaintsForAge(ageMonths()).some((c) => c.id === v)) S.kase.chief_complaint = v; continue; }
     if (QB.some((b) => b.field === f) && (S.flagsCleared || S.followup)) continue; // 打字說「沒有」不能取消已經成立的警訊
-    setAnswer(f, v);
+    setAnswer(f, v, says[f]);
   }
   pruneToSpec();
   if (queue.length) return go("redconfirm", { queue, crisis });
